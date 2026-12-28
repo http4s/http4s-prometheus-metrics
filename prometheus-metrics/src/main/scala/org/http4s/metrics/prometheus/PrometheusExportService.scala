@@ -25,6 +25,7 @@ import io.prometheus.metrics.expositionformats.PrometheusProtobufWriter
 import io.prometheus.metrics.expositionformats.PrometheusTextFormatWriter
 import io.prometheus.metrics.instrumentation.jvm._
 import io.prometheus.metrics.model.registry.PrometheusRegistry
+import io.prometheus.metrics.model.snapshots.MetricSnapshots
 import org.http4s.Uri.Path
 import org.http4s._
 import org.http4s.syntax.all._
@@ -104,13 +105,20 @@ object PrometheusExportService {
   def generateResponse[F[_]: Sync](
       contentType: String,
       prometheusRegistry: PrometheusRegistry,
+  ): F[Response[F]] =
+    generateResponse(contentType, Sync[F].blocking(prometheusRegistry.scrape()))
+
+  def generateResponse[F[_]: Sync](
+      contentType: String,
+      scrape: F[MetricSnapshots],
   ): F[Response[F]] = for {
     writer <- Sync[F].delay(getWriter(contentType))
+    snapshots <- scrape
     bytes <-
       Resource.fromAutoCloseable(Sync[F].delay(new ByteArrayOutputStream())).use { os =>
         Sync[F]
           .blocking {
-            writer.write(os, prometheusRegistry.scrape())
+            writer.write(os, snapshots)
             os.flush()
             os.toByteArray
           }
@@ -121,9 +129,26 @@ object PrometheusExportService {
     .withHeaders(Header.Raw(ci"Content-Type", writer.getContentType))
 
   def service[F[_]: Sync](prometheusRegistry: PrometheusRegistry): HttpRoutes[F] =
+    service(Sync[F].blocking(prometheusRegistry.scrape()))
+
+  /** Serves `/metrics` from the snapshots that `scrape` returns, so they can be filtered or
+    * transformed before they are rendered. For example, to drop duplicated series instead of
+    * failing the scrape:
+    * {{{
+    *   PrometheusExportService.service[IO](
+    *     IO.blocking(MetricSnapshotsDeduplication.deduplicate(registry.scrape())).flatMap {
+    *       case (snapshots, dropped) =>
+    *         IO.println("Dropped duplicated series: " + dropped)
+    *           .whenA(dropped.nonEmpty)
+    *           .as(snapshots)
+    *     }
+    *   )
+    * }}}
+    */
+  def service[F[_]: Sync](scrape: F[MetricSnapshots]): HttpRoutes[F] =
     HttpRoutes.of[F] {
       case req if req.method == Method.GET && req.pathInfo == metricsPath =>
-        generateResponse(req.headers.get(ci"accept").map(_.head.value), prometheusRegistry)
+        generateResponse(chooseContentType(req.headers.get(ci"accept").map(_.head.value)), scrape)
     }
 
   def service004[F[_]: Sync](prometheusRegistry: PrometheusRegistry): HttpRoutes[F] =

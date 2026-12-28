@@ -18,6 +18,9 @@ package org.http4s.metrics.prometheus
 
 import cats.effect._
 import io.prometheus.metrics.expositionformats.OpenMetricsTextFormatWriter
+import io.prometheus.metrics.model.registry.PrometheusRegistry
+import io.prometheus.metrics.model.snapshots.CounterSnapshot
+import io.prometheus.metrics.model.snapshots.Labels
 import munit.CatsEffectSuite
 import org.http4s.client.dsl.io._
 import org.http4s.dsl.io._
@@ -61,6 +64,55 @@ class PrometheusExportServiceSuite extends CatsEffectSuite {
           )
         }
     }
+  }
+
+  private def counter(value: Double): CounterSnapshot =
+    CounterSnapshot
+      .builder()
+      .name("duplicated")
+      .dataPoint(
+        CounterSnapshot.CounterDataPointSnapshot
+          .builder()
+          .value(value)
+          .labels(Labels.of("label", "value"))
+          .build()
+      )
+      .build()
+
+  private def registryWithDuplicatedSeries: PrometheusRegistry = {
+    val registry = new PrometheusRegistry()
+    registry.register(() => counter(1.0))
+    registry.register(() => counter(2.0))
+    registry
+  }
+
+  test("Renders deduplicated snapshots passed to `service(scrape)`") {
+    val registry = registryWithDuplicatedSeries
+
+    val scrape = IO(MetricSnapshotsDeduplication.deduplicate(registry.scrape())).map {
+      case (snapshots, dropped) =>
+        assertEquals(dropped, List(("duplicated", Labels.of("label", "value"))))
+        snapshots
+    }
+
+    PrometheusExportService
+      .service[IO](scrape)
+      .orNotFound
+      .run(GET(uri"/metrics"))
+      .flatMap(_.as[String])
+      .map { body =>
+        val series = body.linesIterator.filter(_.startsWith("duplicated_total{")).toList
+        assertEquals(series.length, 1, series)
+        assert(series.head.matches("duplicated_total\\{label=\"value\"\\} [12]\\.0"), series)
+      }
+  }
+
+  test("`deduplicate` returns the snapshots unchanged when there are no duplicates") {
+    val registry = new PrometheusRegistry()
+    registry.register(() => counter(1.0))
+    val snapshots = registry.scrape()
+
+    assert(MetricSnapshotsDeduplication.deduplicate(snapshots)._1 eq snapshots)
   }
 
 }
