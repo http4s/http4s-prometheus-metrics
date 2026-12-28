@@ -21,16 +21,17 @@ import cats.syntax.all._
 import io.prometheus.metrics.config.PrometheusProperties
 import io.prometheus.metrics.expositionformats.ExpositionFormatWriter
 import io.prometheus.metrics.expositionformats.OpenMetricsTextFormatWriter
+import io.prometheus.metrics.expositionformats.PrometheusProtobufWriter
 import io.prometheus.metrics.expositionformats.PrometheusTextFormatWriter
 import io.prometheus.metrics.instrumentation.jvm._
 import io.prometheus.metrics.model.registry.PrometheusRegistry
+import io.prometheus.metrics.model.snapshots.MetricSnapshots
 import org.http4s.Uri.Path
 import org.http4s._
 import org.http4s.syntax.all._
 import org.typelevel.ci._
 
 import java.io.ByteArrayOutputStream
-import java.nio.charset.StandardCharsets
 
 /*
  * PrometheusExportService Contains an HttpService
@@ -47,6 +48,7 @@ object PrometheusExportService {
   private val openMetricsTextFormatWriter = new OpenMetricsTextFormatWriter(false, false)
   private val prometheusTextFormatWriter =
     PrometheusTextFormatWriter.builder().setIncludeCreatedTimestamps(false).build()
+  private val prometheusProtobufWriter = new PrometheusProtobufWriter()
 
   private val metricsPath: Path = path"/metrics"
 
@@ -82,13 +84,19 @@ object PrometheusExportService {
 
   private def chooseContentType(acceptsHeader: Option[String]) =
 
-    if (acceptsHeader.exists(openMetricsTextFormatWriter.accepts)) {
+    if (
+      prometheusProtobufWriter.isAvailable && acceptsHeader.exists(prometheusProtobufWriter.accepts)
+    ) {
+      PrometheusProtobufWriter.CONTENT_TYPE
+    } else if (acceptsHeader.exists(openMetricsTextFormatWriter.accepts)) {
       OpenMetricsTextFormatWriter.CONTENT_TYPE
     } else {
       PrometheusTextFormatWriter.CONTENT_TYPE
     }
 
   private def getWriter(contentType: String): ExpositionFormatWriter = contentType match {
+    case PrometheusProtobufWriter.CONTENT_TYPE if prometheusProtobufWriter.isAvailable =>
+      prometheusProtobufWriter
     case OpenMetricsTextFormatWriter.CONTENT_TYPE => openMetricsTextFormatWriter
     case PrometheusTextFormatWriter.CONTENT_TYPE => prometheusTextFormatWriter
     case _ => prometheusTextFormatWriter
@@ -97,26 +105,50 @@ object PrometheusExportService {
   def generateResponse[F[_]: Sync](
       contentType: String,
       prometheusRegistry: PrometheusRegistry,
+  ): F[Response[F]] =
+    generateResponse(contentType, Sync[F].blocking(prometheusRegistry.scrape()))
+
+  def generateResponse[F[_]: Sync](
+      contentType: String,
+      scrape: F[MetricSnapshots],
   ): F[Response[F]] = for {
     writer <- Sync[F].delay(getWriter(contentType))
-    text <-
+    snapshots <- scrape
+    bytes <-
       Resource.fromAutoCloseable(Sync[F].delay(new ByteArrayOutputStream())).use { os =>
         Sync[F]
           .blocking {
-            writer.write(os, prometheusRegistry.scrape())
+            writer.write(os, snapshots)
             os.flush()
-            os.toString(StandardCharsets.UTF_8.name())
+            os.toByteArray
           }
 
       }
   } yield Response[F](Status.Ok)
-    .withEntity(text)
+    .withEntity(bytes)
     .withHeaders(Header.Raw(ci"Content-Type", writer.getContentType))
 
   def service[F[_]: Sync](prometheusRegistry: PrometheusRegistry): HttpRoutes[F] =
+    service(Sync[F].blocking(prometheusRegistry.scrape()))
+
+  /** Serves `/metrics` from the snapshots that `scrape` returns, so they can be filtered or
+    * transformed before they are rendered. For example, to drop duplicated series instead of
+    * failing the scrape:
+    * {{{
+    *   PrometheusExportService.service[IO](
+    *     IO.blocking(MetricSnapshotsDeduplication.deduplicate(registry.scrape())).flatMap {
+    *       case (snapshots, dropped) =>
+    *         IO.println("Dropped duplicated series: " + dropped)
+    *           .whenA(dropped.nonEmpty)
+    *           .as(snapshots)
+    *     }
+    *   )
+    * }}}
+    */
+  def service[F[_]: Sync](scrape: F[MetricSnapshots]): HttpRoutes[F] =
     HttpRoutes.of[F] {
       case req if req.method == Method.GET && req.pathInfo == metricsPath =>
-        generateResponse(req.headers.get(ci"accept").map(_.head.value), prometheusRegistry)
+        generateResponse(chooseContentType(req.headers.get(ci"accept").map(_.head.value)), scrape)
     }
 
   def service004[F[_]: Sync](prometheusRegistry: PrometheusRegistry): HttpRoutes[F] =
