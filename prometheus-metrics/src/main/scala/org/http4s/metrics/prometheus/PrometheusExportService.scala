@@ -21,6 +21,7 @@ import cats.syntax.all._
 import io.prometheus.metrics.config.PrometheusProperties
 import io.prometheus.metrics.expositionformats.ExpositionFormatWriter
 import io.prometheus.metrics.expositionformats.OpenMetricsTextFormatWriter
+import io.prometheus.metrics.expositionformats.PrometheusProtobufWriter
 import io.prometheus.metrics.expositionformats.PrometheusTextFormatWriter
 import io.prometheus.metrics.instrumentation.jvm._
 import io.prometheus.metrics.model.registry.PrometheusRegistry
@@ -30,7 +31,6 @@ import org.http4s.syntax.all._
 import org.typelevel.ci._
 
 import java.io.ByteArrayOutputStream
-import java.nio.charset.StandardCharsets
 
 /*
  * PrometheusExportService Contains an HttpService
@@ -47,6 +47,7 @@ object PrometheusExportService {
   private val openMetricsTextFormatWriter = new OpenMetricsTextFormatWriter(false, false)
   private val prometheusTextFormatWriter =
     PrometheusTextFormatWriter.builder().setIncludeCreatedTimestamps(false).build()
+  private val prometheusProtobufWriter = new PrometheusProtobufWriter()
 
   private val metricsPath: Path = path"/metrics"
 
@@ -82,13 +83,19 @@ object PrometheusExportService {
 
   private def chooseContentType(acceptsHeader: Option[String]) =
 
-    if (acceptsHeader.exists(openMetricsTextFormatWriter.accepts)) {
+    if (
+      prometheusProtobufWriter.isAvailable && acceptsHeader.exists(prometheusProtobufWriter.accepts)
+    ) {
+      PrometheusProtobufWriter.CONTENT_TYPE
+    } else if (acceptsHeader.exists(openMetricsTextFormatWriter.accepts)) {
       OpenMetricsTextFormatWriter.CONTENT_TYPE
     } else {
       PrometheusTextFormatWriter.CONTENT_TYPE
     }
 
   private def getWriter(contentType: String): ExpositionFormatWriter = contentType match {
+    case PrometheusProtobufWriter.CONTENT_TYPE if prometheusProtobufWriter.isAvailable =>
+      prometheusProtobufWriter
     case OpenMetricsTextFormatWriter.CONTENT_TYPE => openMetricsTextFormatWriter
     case PrometheusTextFormatWriter.CONTENT_TYPE => prometheusTextFormatWriter
     case _ => prometheusTextFormatWriter
@@ -99,18 +106,18 @@ object PrometheusExportService {
       prometheusRegistry: PrometheusRegistry,
   ): F[Response[F]] = for {
     writer <- Sync[F].delay(getWriter(contentType))
-    text <-
+    bytes <-
       Resource.fromAutoCloseable(Sync[F].delay(new ByteArrayOutputStream())).use { os =>
         Sync[F]
           .blocking {
             writer.write(os, prometheusRegistry.scrape())
             os.flush()
-            os.toString(StandardCharsets.UTF_8.name())
+            os.toByteArray
           }
 
       }
   } yield Response[F](Status.Ok)
-    .withEntity(text)
+    .withEntity(bytes)
     .withHeaders(Header.Raw(ci"Content-Type", writer.getContentType))
 
   def service[F[_]: Sync](prometheusRegistry: PrometheusRegistry): HttpRoutes[F] =

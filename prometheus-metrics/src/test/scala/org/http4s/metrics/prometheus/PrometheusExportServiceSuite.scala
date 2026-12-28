@@ -17,10 +17,13 @@
 package org.http4s.metrics.prometheus
 
 import cats.effect._
+import io.prometheus.metrics.expositionformats.OpenMetricsTextFormatWriter
 import munit.CatsEffectSuite
 import org.http4s.client.dsl.io._
 import org.http4s.dsl.io._
+import org.http4s.headers.Accept
 import org.http4s.implicits._
+import org.typelevel.ci._
 
 class PrometheusExportServiceSuite extends CatsEffectSuite {
 
@@ -38,6 +41,24 @@ class PrometheusExportServiceSuite extends CatsEffectSuite {
             assert(clue(lines).contains("# HELP process_open_fds Number of open file descriptors."))
             assert(clue(lines).contains("# TYPE process_open_fds gauge"))
           }
+        }
+    }
+  }
+
+  test("Falls back to a text format when protobuf is requested but not on the classpath") {
+    val accept = Accept.parse(
+      "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.6," +
+        "application/openmetrics-text;version=1.0.0;q=0.5,text/plain;version=0.0.4;q=0.3,*/*;q=0.1"
+    )
+
+    PrometheusExportService.build[IO].use { svc =>
+      svc.routes.orNotFound
+        .run(GET(uri"/metrics", accept.toOption.get))
+        .map { resp =>
+          assertEquals(
+            resp.headers.get(ci"Content-Type").map(_.head.value),
+            Some(OpenMetricsTextFormatWriter.CONTENT_TYPE),
+          )
         }
     }
   }
